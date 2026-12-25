@@ -1,0 +1,20 @@
+services:
+  pob:
+    build: .
+    container_name: cf-pob
+    restart: unless-stopped
+    ports:
+      - "${POB_BIND:-127.0.0.1}:9989:9989"
+    environment:
+      POB_PORT: "9989"
+      POB_PROXY: "${POB_PROXY:-}"
+      POB_COUNTRY: "${POB_COUNTRY:-US}"
+      POB_V8_FLAGS: "${POB_V8_FLAGS:---turbofan --single-threaded-gc --min-semi-space-size=64 --max-semi-space-size=64 --initial-old-space-size=256}"
+      API_KEY: "${API_KEY:-}"
+    shm_size: "256m"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:9989/health',timeout=2).status==200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

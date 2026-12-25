@@ -1,0 +1,505 @@
+#!/usr/bin/env python3
+"""HTTP wrapper around the cf-solve binary.
+
+Endpoints:
+  POST /solve              — Run cf-solve, return rich JSON
+  POST /session-request    — Follow-up request using stored session
+  GET  /response/<id>      — Retrieve stored response body
+  GET  /health             — Health check
+
+Listens on 0.0.0.0:9989 by default (POB_PORT env var).
+"""
+
+import hashlib
+import json
+import os
+import subprocess
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
+
+BINARY = os.environ.get("POB_BINARY", "/opt/pob/cf-solve")
+MACHINE = os.environ.get("POB_MACHINE", "/opt/pob/profile")
+DEFAULT_PROXY = os.environ.get("POB_PROXY", "")
+TIMER_FACTOR = os.environ.get("POB_TIMER_FACTOR", "0.4")
+COUNTRY = os.environ.get("POB_COUNTRY", "US")
+PORT = int(os.environ.get("POB_PORT", 9989))
+
+# Auth: comma-separated API keys. Empty = auth disabled.
+_raw_api_keys = os.environ.get("API_KEY", "").strip()
+API_KEYS: set = {k.strip() for k in _raw_api_keys.split(",") if k.strip()}
+_PUBLIC_PATHS = {"/health"}
+
+# --- Session & response storage (in-memory, TTL-based) ---
+
+_sessions = {}       # session_id -> {cookies, headers, user_agent, proxy, host, fingerprint, exit, expires_at}
+_responses = {}      # request_id -> {url, status, headers, body, body_encoding, expires_at}
+_store_lock = threading.Lock()
+
+SESSION_TTL = 25 * 60     # 25 minutes
+RESPONSE_TTL = 24 * 3600  # 24 hours
+_next_request_id = 1
+_id_lock = threading.Lock()
+
+
+def _new_request_id():
+    global _next_request_id
+    with _id_lock:
+        rid = _next_request_id
+        _next_request_id += 1
+    return rid
+
+
+def _new_session_id():
+    return "ss_" + hashlib.sha256(os.urandom(24)).hexdigest()[:24]
+
+
+def _gc_expired():
+    """Remove expired sessions and responses."""
+    now = time.time()
+    with _store_lock:
+        for sid in [k for k, v in _sessions.items() if v["expires_at"] < now]:
+            del _sessions[sid]
+        for rid in [k for k, v in _responses.items() if v["expires_at"] < now]:
+            del _responses[rid]
+
+
+def _proxy_to_url(proxy):
+    """Convert structured proxy object to URL string, or pass through strings."""
+    if proxy is None:
+        return ""
+    if isinstance(proxy, str):
+        return proxy
+    if isinstance(proxy, dict):
+        ptype = proxy.get("type", "http")
+        host = proxy.get("host", "")
+        port = proxy.get("port", "")
+        user = proxy.get("username", "")
+        pwd = proxy.get("password", "")
+        if not host:
+            return ""
+        auth = f"{user}:{pwd}@" if user else ""
+        return f"{ptype}://{auth}{host}:{port}"
+    return ""
+
+
+def _run_solve(params: dict) -> dict:
+    """Synchronous cf-solve execution."""
+    url = params.get("url", "")
+    sitekey = params.get("sitekey")
+    timeout = int(params.get("timeout", params.get("timeout_ms", 45000)) if "timeout_ms" in params else params.get("timeout", 45))
+    # Handle timeout_ms (milliseconds) from ProofOfBot-compatible clients
+    if "timeout_ms" in params and "timeout" not in params:
+        timeout = max(5, min(45, int(params["timeout_ms"]) // 1000))
+    proxy = _proxy_to_url(params.get("proxy")) or DEFAULT_PROXY
+    preclearance = params.get("preclearance", False)
+
+    if not url:
+        return {"error": "url required"}
+
+    args = [
+        BINARY, url,
+        "--wait", str(timeout),
+        "--machine", MACHINE,
+        "--country", COUNTRY,
+        "--json",
+    ]
+    if proxy:
+        args.extend(["--proxy", proxy])
+
+    action = params.get("action")
+    cdata = params.get("cdata")
+
+    # New binary uses CLI flags instead of env vars for Turnstile
+    if sitekey:
+        args.extend(["--sitekey", sitekey])
+        args.append("--turnstile")
+    if action:
+        args.extend(["--action", str(action)])
+    if cdata:
+        args.extend(["--cdata", str(cdata)])
+    if preclearance:
+        args.append("--clearance")
+
+    # V8 flags: enable TurboFan for faster JS execution
+    v8_flags = os.environ.get("POB_V8_FLAGS", "")
+    if v8_flags:
+        args.extend(["--v8-flags", v8_flags])
+
+    env = {**os.environ}
+
+    t0 = time.monotonic()
+    try:
+        result = subprocess.run(
+            args, capture_output=True, text=True,
+            timeout=timeout + 15, env=env,
+        )
+    except subprocess.TimeoutExpired:
+        return {"error": "timeout", "message": f"binary timed out after {timeout + 15}s"}
+    elapsed = time.monotonic() - t0
+
+    if result.returncode != 0:
+        err_text = result.stderr[:500].strip()
+        return {"error": "solve_failed", "message": err_text}
+
+    raw = result.stdout.strip()
+    if not raw:
+        return {"error": "solve_failed", "message": "binary returned empty output"}
+
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as e:
+        return {"error": "solve_failed", "message": f"invalid JSON: {e}"}
+
+    # Enrich with server-side data
+    request_id = _new_request_id()
+    data["request_id"] = request_id
+    data["_elapsed"] = round(elapsed, 3)
+
+    # Determine proxy indicator
+    if proxy == DEFAULT_PROXY and DEFAULT_PROXY:
+        data["proxy"] = "pool"
+    elif proxy:
+        data["proxy"] = "caller"
+    else:
+        data["proxy"] = "direct"
+
+    # Store response body for later retrieval
+    body = data.get("body", "")
+    body_encoding = "utf8"
+    try:
+        body.encode("utf-8")
+    except (UnicodeDecodeError, AttributeError):
+        import base64
+        body = base64.b64encode(body.encode("latin-1", errors="replace")).decode()
+        body_encoding = "base64"
+
+    resp_expires = time.time() + RESPONSE_TTL
+    with _store_lock:
+        _responses[request_id] = {
+            "request_id": request_id,
+            "url": data.get("url", url),
+            "status": data.get("status", 0),
+            "headers": [],  # response headers (not request headers)
+            "body": body,
+            "body_encoding": body_encoding,
+            "truncated": False,
+            "expires_at": resp_expires,
+        }
+
+    # Add response reference
+    data["response"] = {
+        "status": data.get("status", 0),
+        "url": data.get("url", url),
+        "bytes": len(body),
+        "truncated": False,
+        "content_type": "text/html; charset=utf-8",
+        "href": f"/response/{request_id}",
+        "expires_at": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(resp_expires)),
+    }
+
+    # Create session for follow-up requests (only for pool/caller proxy solves)
+    if data.get("cleared") and proxy:
+        session_id = _new_session_id()
+        sess_expires = time.time() + SESSION_TTL
+        with _store_lock:
+            _sessions[session_id] = {
+                "cookies": {c["name"]: c["value"] for c in data.get("cookies", [])},
+                "headers": data.get("headers", []),
+                "user_agent": data.get("user_agent", ""),
+                "proxy": proxy,
+                "host": data.get("host", ""),
+                "fingerprint": data.get("fingerprint"),
+                "exit": data.get("exit"),
+                "expires_at": sess_expires,
+            }
+        data["session"] = {
+            "id": session_id,
+            "href": f"/session-request/{session_id}",
+            "expires_at": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(sess_expires)),
+        }
+
+    return data
+
+
+def _session_request(session_id: str, params: dict) -> dict:
+    """Make a follow-up request using a stored session."""
+    with _store_lock:
+        session = _sessions.get(session_id)
+    if not session or session["expires_at"] < time.time():
+        return {"error": "not_found", "message": "unknown or expired session"}
+
+    url = params.get("url", "")
+    method = params.get("method", "GET").upper()
+    extra_headers = params.get("headers", {})
+    body = params.get("body", params.get("body_base64", ""))
+
+    if not url:
+        return {"error": "bad_request", "message": "url required"}
+
+    # Validate same host
+    req_host = urlparse(url).hostname or ""
+    sess_host = session["host"]
+    if sess_host and req_host and not (req_host == sess_host or req_host.endswith("." + sess_host)):
+        return {"error": "bad_request", "message": f"url host {req_host} doesn't match session host {sess_host}"}
+
+    # Build curl command using the session's TLS fingerprint proxy
+    # We use curl_cffi or plain curl with the same headers/cookies
+    import urllib.request
+    import urllib.error
+
+    # Build request headers from session
+    req_headers = {}
+    for pair in session["headers"]:
+        if isinstance(pair, (list, tuple)) and len(pair) == 2:
+            name, value = pair
+            # Skip headers that shouldn't be forwarded
+            if name.lower() not in ("host", "content-length", "transfer-encoding"):
+                req_headers[name] = value
+
+    # Apply extra headers
+    if isinstance(extra_headers, dict):
+        req_headers.update(extra_headers)
+    elif isinstance(extra_headers, list):
+        for pair in extra_headers:
+            if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                req_headers[pair[0]] = pair[1]
+
+    # Add cookies
+    cookies = session["cookies"]
+    if cookies:
+        cookie_str = "; ".join(f"{k}={v}" for k, v in cookies.items())
+        existing = req_headers.get("cookie", "")
+        req_headers["cookie"] = f"{existing}; {cookie_str}" if existing else cookie_str
+
+    try:
+        req = urllib.request.Request(url, method=method, headers=req_headers)
+        if body and method in ("POST", "PUT", "PATCH"):
+            if isinstance(body, str):
+                body = body.encode("utf-8")
+            req.data = body
+
+        # Use the session proxy
+        proxy = session["proxy"]
+        if proxy:
+            proxy_handler = urllib.request.ProxyHandler({
+                "http": proxy,
+                "https": proxy,
+            })
+            opener = urllib.request.build_opener(proxy_handler)
+        else:
+            opener = urllib.request.build_opener()
+
+        with opener.open(req, timeout=30) as resp:
+            resp_body = resp.read()
+            resp_status = resp.status
+            resp_headers = list(resp.headers.items())
+    except urllib.error.HTTPError as e:
+        resp_body = e.read()
+        resp_status = e.code
+        resp_headers = list(e.headers.items())
+    except Exception as e:
+        return {"error": "request_failed", "message": str(e)}
+
+    # Update session cookies from Set-Cookie headers
+    for name, value in resp_headers:
+        if name.lower() == "set-cookie":
+            cookie_part = value.split(";")[0]
+            if "=" in cookie_part:
+                cname, cval = cookie_part.split("=", 1)
+                with _store_lock:
+                    if session_id in _sessions:
+                        _sessions[session_id]["cookies"][cname.strip()] = cval.strip()
+
+    # Determine body encoding
+    body_encoding = "utf8"
+    try:
+        resp_body_str = resp_body.decode("utf-8")
+    except UnicodeDecodeError:
+        import base64
+        resp_body_str = base64.b64encode(resp_body).decode()
+        body_encoding = "base64"
+
+    request_id = _new_request_id()
+    resp_expires = time.time() + RESPONSE_TTL
+
+    # Store response
+    with _store_lock:
+        _responses[request_id] = {
+            "request_id": request_id,
+            "url": url,
+            "status": resp_status,
+            "headers": resp_headers,
+            "body": resp_body_str,
+            "body_encoding": body_encoding,
+            "truncated": len(resp_body) > 1_000_000,
+            "expires_at": resp_expires,
+        }
+
+    # Refresh session TTL
+    with _store_lock:
+        if session_id in _sessions:
+            _sessions[session_id]["expires_at"] = time.time() + SESSION_TTL
+
+    result_cookies = []
+    with _store_lock:
+        if session_id in _sessions:
+            result_cookies = [{"name": k, "value": v} for k, v in _sessions[session_id]["cookies"].items()]
+
+    return {
+        "request_id": request_id,
+        "session": {
+            "id": session_id,
+            "expires_at": time.strftime("%Y-%m-%dT%H:%M:%S.000Z",
+                                        time.gmtime(_sessions.get(session_id, {}).get("expires_at", 0))),
+        },
+        "url": url,
+        "status": resp_status,
+        "protocol": "h2",
+        "headers": resp_headers,
+        "body": resp_body_str if len(resp_body_str) <= 500_000 else resp_body_str[:500_000],
+        "body_encoding": body_encoding,
+        "truncated": len(resp_body) > 500_000,
+        "cookies": result_cookies,
+        "response": {
+            "href": f"/response/{request_id}",
+            "expires_at": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(resp_expires)),
+        },
+    }
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        msg = fmt % args
+        if "/health" not in msg:
+            print(f"[pob-server] {msg}", flush=True)
+
+    def _respond(self, status: int, body: dict):
+        data = json.dumps(body, separators=(",", ":")).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _check_auth(self) -> bool:
+        """Return True if authorized. Sends 401 and returns False otherwise."""
+        if not API_KEYS:
+            return True
+        path = self.path.split("?")[0]
+        if path in _PUBLIC_PATHS:
+            return True
+        key = self.headers.get("X-API-Key", "")
+        if not key:
+            # Check query param
+            if "?" in self.path and "api_key=" in self.path:
+                from urllib.parse import parse_qs, urlparse as _up
+                qs = parse_qs(_up(self.path).query)
+                key = qs.get("api_key", [""])[0]
+        if not key:
+            auth = self.headers.get("Authorization", "")
+            if auth.lower().startswith("bearer "):
+                key = auth[7:].strip()
+        if key not in API_KEYS:
+            self._respond(401, {"error": "unauthorized"})
+            return False
+        return True
+
+    def do_GET(self):
+        if not self._check_auth():
+            return
+        if self.path == "/health" or self.path.startswith("/health?"):
+            self._respond(200, {
+                "status": "ok",
+                "binary": BINARY,
+                "sessions": len(_sessions),
+                "responses": len(_responses),
+            })
+        elif self.path.startswith("/response/"):
+            try:
+                request_id = int(self.path.split("/")[-1])
+            except ValueError:
+                self._respond(400, {"error": "bad_request", "message": "invalid request_id"})
+                return
+            with _store_lock:
+                resp = _responses.get(request_id)
+            if not resp or resp["expires_at"] < time.time():
+                self._respond(404, {"error": "not_found", "message": "unknown or expired response"})
+                return
+            self._respond(200, resp)
+        else:
+            self._respond(404, {"error": "not_found"})
+
+    def do_POST(self):
+        if not self._check_auth():
+            return
+        try:
+            length = int(self.headers.get("Content-Length", 0))
+            raw = self.rfile.read(length) if length else b"{}"
+            params = json.loads(raw.decode())
+        except Exception as e:
+            self._respond(400, {"error": "bad_request", "message": str(e)})
+            return
+
+        path = self.path.split("?")[0]
+
+        # Translate standard API field names
+        if "siteurl" in params and "url" not in params:
+            params["url"] = params.pop("siteurl")
+
+        if path == "/solve-challenge":
+            # CF challenge solve — same as /solve but no sitekey needed
+            params.pop("sitekey", None)
+
+        if path == "/solve" or path == "/solve-challenge":
+            t0 = time.monotonic()
+            result = _run_solve(params)
+            elapsed = time.monotonic() - t0
+            status = 200 if "error" not in result else (
+                504 if result.get("error") == "timeout" else 502
+            )
+            url = params.get("url", "?")
+            sitekey = params.get("sitekey", "")
+            key_short = sitekey[:10] + "…" if len(sitekey) > 10 else sitekey
+            if status == 200:
+                token_len = len(result.get("body", ""))
+                session_id = (result.get("session") or {}).get("id", "-")
+                print(f"[pob-server] ✓ {elapsed:.2f}s {url} key={key_short} "
+                      f"token={token_len}ch verdict={result.get('verdict','?')} "
+                      f"session={session_id}", flush=True)
+            else:
+                print(f"[pob-server] ✗ {elapsed:.2f}s {url} key={key_short} "
+                      f"error={result.get('error','?')}: {result.get('message','')[:80]}", flush=True)
+            self._respond(status, result)
+
+        elif self.path.startswith("/session-request/"):
+            session_id = self.path.split("/")[-1]
+            result = _session_request(session_id, params)
+            status = 200 if "error" not in result else (
+                404 if result.get("error") == "not_found" else 502
+            )
+            print(f"[pob-server] session {session_id[:12]}… {params.get('method','GET')} "
+                  f"{params.get('url','?')} → {result.get('status', '?')}", flush=True)
+            self._respond(status, result)
+
+        else:
+            self._respond(404, {"error": "not_found"})
+
+        # Periodic GC
+        _gc_expired()
+
+
+def main():
+    server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    print(f"[pob-server] listening on http://0.0.0.0:{PORT}", flush=True)
+    print(f"[pob-server] binary={BINARY} machine={MACHINE}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    server.server_close()
+
+
+if __name__ == "__main__":
+    main()
