@@ -94,6 +94,7 @@ def _run_solve(params: dict) -> dict:
         timeout = max(5, min(45, int(params["timeout_ms"]) // 1000))
     proxy = _proxy_to_url(params.get("proxy")) or DEFAULT_PROXY
     preclearance = params.get("preclearance", False)
+    challenge_mode = params.get("_challenge", False)
 
     if not url:
         return {"error": "url required"}
@@ -111,7 +112,7 @@ def _run_solve(params: dict) -> dict:
     action = params.get("action")
     cdata = params.get("cdata")
 
-    # New binary uses CLI flags instead of env vars for Turnstile
+    # Turnstile mode: build widget page from sitekey
     if sitekey:
         args.extend(["--sitekey", sitekey])
         args.append("--turnstile")
@@ -119,7 +120,9 @@ def _run_solve(params: dict) -> dict:
         args.extend(["--action", str(action)])
     if cdata:
         args.extend(["--cdata", str(cdata)])
-    if preclearance:
+
+    # Challenge mode: return clearance headers, not page body
+    if preclearance or challenge_mode:
         args.append("--clearance")
 
     # V8 flags: enable TurboFan for faster JS execution
@@ -449,8 +452,9 @@ class Handler(BaseHTTPRequestHandler):
             params["url"] = params.pop("siteurl")
 
         if path == "/solve-challenge":
-            # CF challenge solve — same as /solve but no sitekey needed
+            # CF challenge solve — return clearance headers, not page body
             params.pop("sitekey", None)
+            params["_challenge"] = True
 
         if path == "/solve" or path == "/solve-challenge":
             t0 = time.monotonic()
@@ -459,6 +463,31 @@ class Handler(BaseHTTPRequestHandler):
             status = 200 if "error" not in result else (
                 504 if result.get("error") == "timeout" else 502
             )
+
+            # For /solve-challenge, transform to standard API format
+            if path == "/solve-challenge" and status == 200:
+                cf_clearance = ""
+                user_agent = ""
+                for h in result.get("headers", []):
+                    if h[0].lower() == "cookie" and "cf_clearance=" in h[1]:
+                        for part in h[1].split("; "):
+                            if part.startswith("cf_clearance="):
+                                cf_clearance = part[len("cf_clearance="):]
+                    if h[0].lower() == "user-agent":
+                        user_agent = h[1]
+                if not user_agent:
+                    user_agent = result.get("user_agent", "")
+                result = {
+                    "cf_clearance": cf_clearance,
+                    "user_agent": user_agent,
+                    "status": result.get("status", 0),
+                    "challenged": result.get("verdict", "") != "unchallenged",
+                    "elapsed": f"{elapsed:.2f}s",
+                    "final_url": result.get("url", ""),
+                }
+                if not cf_clearance:
+                    result["message"] = "No cf_clearance obtained"
+
             url = params.get("url", "?")
             sitekey = params.get("sitekey", "")
             key_short = sitekey[:10] + "…" if len(sitekey) > 10 else sitekey
