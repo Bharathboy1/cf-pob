@@ -259,7 +259,7 @@ def _run_solve(params: dict) -> dict:
     print(f"[timing] cmd: {' '.join(args[:6])}... deobf={'on' if deobf_enabled else 'off'}", flush=True)
 
     # With deobf, use shorter timeout so retry has headroom
-    first_timeout = min(timeout, 15) if deobf_enabled else timeout
+    first_timeout = min(timeout, 8) if deobf_enabled else timeout
     first_args = list(args)
     wait_idx = first_args.index("--wait") if "--wait" in first_args else -1
     if wait_idx >= 0 and deobf_enabled:
