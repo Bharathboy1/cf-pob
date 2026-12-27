@@ -50,7 +50,7 @@ ALLOCATOR_PATTERNS = {
     "mimalloc": ["libmimalloc.so.2"],
 }
 DEFAULT_ALLOCATOR = os.environ.get("POB_ALLOCATOR", "tcmalloc")
-TIMER_SCALE = os.environ.get("POB_TIMER_SCALE", "")
+TIMER_SCALE = os.environ.get("POB_TIMER_SCALE", "0.8")
 
 # Deobfuscation: external rewrite command applied to challenge scripts.
 # Set POB_DEOBF_CMD to the cfsolve binary path to enable; empty disables.
@@ -58,7 +58,7 @@ TIMER_SCALE = os.environ.get("POB_TIMER_SCALE", "")
 # _run_solve retries without deobf when script_errors > 0.
 DEOBF_CMD = os.environ.get("POB_DEOBF_CMD", "")
 DEOBF_ROUNDS = os.environ.get("POB_DEOBF_ROUNDS", "2")
-DEOBF_SKIP = os.environ.get("POB_DEOBF_SKIP", "dead properties,statements,control flow,state machines,int32 helpers,arrow blocks,dispatch")
+DEOBF_SKIP = os.environ.get("POB_DEOBF_SKIP", "dead properties,statements,control flow,state machines,int32 helpers,arrow blocks,dispatch,helper objects")
 _deobf_counter = 0
 _deobf_lock = threading.Lock()
 
