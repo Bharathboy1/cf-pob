@@ -258,15 +258,28 @@ def _run_solve(params: dict) -> dict:
     t_args = time.monotonic()
     print(f"[timing] cmd: {' '.join(args[:6])}... deobf={'on' if deobf_enabled else 'off'}", flush=True)
 
-    data, elapsed, stderr_lines = _exec_solve(args, env, timeout)
+    # With deobf, use shorter timeout so retry has headroom
+    first_timeout = min(timeout, 15) if deobf_enabled else timeout
+    first_args = list(args)
+    wait_idx = first_args.index("--wait") if "--wait" in first_args else -1
+    if wait_idx >= 0 and deobf_enabled:
+        first_args[wait_idx + 1] = str(first_timeout)
+    data, elapsed, stderr_lines = _exec_solve(first_args, env, first_timeout)
 
-    # Retry without deobf if script errors occurred (cfsolve deobf bug ~12%)
-    if deobf_enabled and isinstance(data, dict) and not data.get("error"):
-        script_errors = data.get("script_errors") or []
-        cleared = data.get("cleared", False)
-        token = data.get("turnstile") or ""
-        if (script_errors or (not cleared and not token)) and not data.get("_no_retry"):
-            print(f"[deobf] script errors with deobf, retrying without: {str(script_errors)[:200]}", flush=True)
+    # Retry without deobf on failure (cfsolve deobf can break ~2% of scripts)
+    if deobf_enabled:
+        need_retry = False
+        if isinstance(data, dict) and data.get("error"):
+            need_retry = True
+            print(f"[deobf] binary failed with deobf: {data.get('message','')[:200]}, retrying without", flush=True)
+        elif isinstance(data, dict):
+            script_errors = data.get("script_errors") or []
+            cleared = data.get("cleared", False)
+            token = data.get("turnstile") or ""
+            if script_errors or (not cleared and not token):
+                need_retry = True
+                print(f"[deobf] solve failed with deobf (serr={len(script_errors) if isinstance(script_errors, list) else script_errors}), retrying without", flush=True)
+        if need_retry:
             env2 = {k: v for k, v in env.items()
                     if not k.startswith("CFSOLVE_") and k not in ("CF_REWRITE_CMD", "CF_REWRITE_DUMP", "CF_LOG")}
             env2["CF_TIMING"] = "1"
@@ -277,7 +290,7 @@ def _run_solve(params: dict) -> dict:
                 if cleared2 or token2:
                     data, elapsed, stderr_lines = data2, elapsed + elapsed2, stderr_lines2
                     deobf_enabled = False
-                    print(f"[deobf] retry succeeded in {elapsed2*1000:.0f}ms", flush=True)
+                    print(f"[deobf] retry without deobf succeeded in {elapsed2*1000:.0f}ms (total {elapsed*1000:.0f}ms)", flush=True)
 
     # Clean up deobf dump directory
     if deobf_dir:
