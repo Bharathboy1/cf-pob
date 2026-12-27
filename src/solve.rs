@@ -363,9 +363,17 @@ fn document_request(url: &str) -> net::Request {
 fn log_timings(started: Instant) {
   let total = started.elapsed().as_secs_f64() * 1000.0;
   let (waiting_network, waiting_timers) = runtime::idle_totals();
-  host::log(format!("main thread: waited {waiting_network:.0} ms on network or workers, {waiting_timers:.0} ms on timers only, busy {:.0} ms", total - waiting_network - waiting_timers));
-  for row in host::js_time_report().iter().take(12) {
-    host::log(format!("js time {row}"));
+  let summary = format!("waited {waiting_network:.0} ms on network or workers, {waiting_timers:.0} ms on timers only, busy {:.0} ms", total - waiting_network - waiting_timers);
+  if std::env::var("CF_TIMING").is_ok() {
+    eprintln!("timing total {total:.0} ms, {summary}");
+    for row in host::js_time_report().iter().take(12) {
+      eprintln!("timing js {row}");
+    }
+  } else {
+    host::log(format!("main thread: {summary}"));
+    for row in host::js_time_report().iter().take(12) {
+      host::log(format!("js time {row}"));
+    }
   }
   bindings::profile_report();
   bindings::missing_report();

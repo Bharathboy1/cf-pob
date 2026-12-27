@@ -360,6 +360,11 @@ pub fn queue_task(realm: RealmId, task: TaskFn) {
   with(|host| host.tasks.push_back((realm, task)));
 }
 
+pub fn timer_scale() -> f64 {
+  static SCALE: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+  *SCALE.get_or_init(|| std::env::var("CF_TIMER_SCALE").ok().and_then(|value| value.parse::<f64>().ok()).filter(|value| value.is_finite() && *value > 0.0).map(|value| value.clamp(0.05, 10.0)).unwrap_or(1.0))
+}
+
 pub fn add_timer(timer: Timer, delay_ms: f64) -> u32 {
   with(|host| {
     let id = host.next_timer;

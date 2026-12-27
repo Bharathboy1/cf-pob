@@ -9,7 +9,8 @@ services:
       POB_PORT: "9989"
       POB_PROXY: "${POB_PROXY:-}"
       POB_COUNTRY: "${POB_COUNTRY:-US}"
-      POB_V8_FLAGS: "${POB_V8_FLAGS:---turbofan --single-threaded-gc --min-semi-space-size=64 --max-semi-space-size=64 --initial-old-space-size=256}"
+      POB_PROFILE: "${POB_PROFILE:-tuned_parallel}"
+      POB_ALLOCATOR: "${POB_ALLOCATOR:-tcmalloc}"
       API_KEY: "${API_KEY:-}"
     shm_size: "256m"
     healthcheck:

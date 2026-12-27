@@ -10,9 +10,11 @@ Endpoints:
 Listens on 0.0.0.0:9989 by default (POB_PORT env var).
 """
 
+import glob
 import hashlib
 import json
 import os
+import re
 import subprocess
 import threading
 import time
@@ -22,9 +24,47 @@ from urllib.parse import urlparse
 BINARY = os.environ.get("POB_BINARY", "/opt/pob/cf-solve")
 MACHINE = os.environ.get("POB_MACHINE", "/opt/pob/profile")
 DEFAULT_PROXY = os.environ.get("POB_PROXY", "")
-TIMER_FACTOR = os.environ.get("POB_TIMER_FACTOR", "0.4")
 COUNTRY = os.environ.get("POB_COUNTRY", "US")
 PORT = int(os.environ.get("POB_PORT", 9989))
+
+# Selectable V8 flag sets. Use {"profile": "name"} per request or POB_PROFILE.
+PARALLEL = "--parallel-compile-tasks-for-eager-toplevel --parallel-compile-tasks-for-lazy"
+PROFILE_FLAGS = {
+    "base": "--turbofan",
+    "parallel_only": f"--turbofan {PARALLEL}",
+    "tuned": "--turbofan --invocation-count-for-maglev=100 --invocation-count-for-turbofan=200 --no-lazy-feedback-allocation --no-single-threaded-gc",
+    "tuned_m50": "--turbofan --invocation-count-for-maglev=50 --invocation-count-for-turbofan=100 --no-lazy-feedback-allocation --no-single-threaded-gc",
+    "tuned_m200": "--turbofan --invocation-count-for-maglev=200 --invocation-count-for-turbofan=300 --no-lazy-feedback-allocation --no-single-threaded-gc",
+    "nomag_tf200": "--turbofan --no-maglev --invocation-count-for-turbofan=200 --no-lazy-feedback-allocation --no-single-threaded-gc",
+    "tuned_parallel": f"--turbofan --invocation-count-for-maglev=100 --invocation-count-for-turbofan=200 --no-lazy-feedback-allocation --no-single-threaded-gc {PARALLEL}",
+    "tuned_parallel_aggr": f"--turbofan --invocation-count-for-maglev=50 --invocation-count-for-turbofan=100 --no-lazy-feedback-allocation --no-single-threaded-gc {PARALLEL}",
+    "tuned_parallel_aggressive": f"--turbofan --invocation-count-for-maglev=10 --invocation-count-for-turbofan=50 --no-lazy-feedback-allocation --no-single-threaded-gc {PARALLEL}",
+}
+DEFAULT_PROFILE = os.environ.get("POB_PROFILE", "tuned_parallel")
+
+# Selectable allocator LD_PRELOAD libraries. Use {"allocator": "name"} or POB_ALLOCATOR.
+ALLOCATOR_PATTERNS = {
+    "jemalloc": ["libjemalloc.so.2"],
+    "tcmalloc": ["libtcmalloc_minimal.so.4", "libtcmalloc.so.4"],
+    "mimalloc": ["libmimalloc.so.2"],
+}
+DEFAULT_ALLOCATOR = os.environ.get("POB_ALLOCATOR", "tcmalloc")
+TIMER_SCALE = os.environ.get("POB_TIMER_SCALE", "")
+
+
+def _resolve_allocator(name):
+    if not name or name.lower() in ("none", "off", "glibc", "0"):
+        return ""
+    if "/" in name:
+        return name if os.path.exists(name) else ""
+    patterns = ALLOCATOR_PATTERNS.get(name.lower())
+    if not patterns:
+        return ""
+    for pattern in patterns:
+        matches = sorted(glob.glob(f"/usr/lib/*/{pattern}") + glob.glob(f"/usr/local/lib/{pattern}"))
+        if matches:
+            return matches[0]
+    return ""
 
 # Auth: comma-separated API keys. Empty = auth disabled.
 _raw_api_keys = os.environ.get("API_KEY", "").strip()
@@ -125,12 +165,34 @@ def _run_solve(params: dict) -> dict:
     if preclearance or challenge_mode:
         args.append("--clearance")
 
-    # V8 flags: enable TurboFan for faster JS execution
-    v8_flags = os.environ.get("POB_V8_FLAGS", "")
+    # V8 flags: selectable performance profiles (or explicit override)
+    profile = str(params.get("profile") or DEFAULT_PROFILE)
+    raw_flags = params.get("v8_flags")
+    if isinstance(raw_flags, str) and raw_flags.strip():
+        profile = "custom"
+        v8_flags = raw_flags.strip()[:2048]
+    elif profile == "custom":
+        v8_flags = os.environ.get("POB_V8_FLAGS", "")
+    else:
+        if profile not in PROFILE_FLAGS:
+            profile = DEFAULT_PROFILE if DEFAULT_PROFILE in PROFILE_FLAGS else "tuned_parallel"
+        v8_flags = PROFILE_FLAGS[profile]
     if v8_flags:
         args.extend(["--v8-flags", v8_flags])
 
+    allocator = str(params.get("allocator") or DEFAULT_ALLOCATOR)
+    preload = _resolve_allocator(allocator)
+    timer_scale = str(params.get("timer_scale") or TIMER_SCALE)
+
     env = {**os.environ}
+    env["CF_TIMING"] = "1"
+    if preload:
+        existing = env.get("LD_PRELOAD", "")
+        env["LD_PRELOAD"] = f"{preload}:{existing}" if existing else preload
+    else:
+        env.pop("LD_PRELOAD", None)
+    if timer_scale:
+        env["CF_TIMER_SCALE"] = timer_scale
 
     t_args = time.monotonic()
     print(f"[timing] args built in {(t_args - time.monotonic())*1000:.0f}ms, spawning subprocess...", flush=True)
@@ -176,6 +238,28 @@ def _run_solve(params: dict) -> dict:
     request_id = _new_request_id()
     data["request_id"] = request_id
     data["_elapsed"] = round(elapsed, 3)
+    data["_profile"] = profile
+    data["_allocator"] = os.path.basename(preload) if preload else "none"
+    timings = {}
+    js_timings = {}
+    for line in stderr_lines:
+        line = line.strip()
+        m = re.match(r"timing total ([\d.]+) ms, waited ([\d.]+) ms on network or workers, ([\d.]+) ms on timers only, busy ([\d.]+) ms", line)
+        if m:
+            timings.update({
+                "total_ms": round(float(m.group(1)), 1),
+                "wait_network_ms": round(float(m.group(2)), 1),
+                "wait_timers_ms": round(float(m.group(3)), 1),
+                "busy_ms": round(float(m.group(4)), 1),
+            })
+            continue
+        m = re.match(r"timing js\s+([\d.]+) ms realm (\S+) (.+)", line)
+        if m:
+            js_timings[f"realm {m.group(2)} {m.group(3)}"] = round(float(m.group(1)), 1)
+    if js_timings:
+        timings["js"] = js_timings
+    if timings:
+        data["_timings"] = timings
 
     # Determine proxy indicator
     if proxy == DEFAULT_PROXY and DEFAULT_PROXY:
@@ -501,6 +585,7 @@ class Handler(BaseHTTPRequestHandler):
                         user_agent = h[1]
                 if not user_agent:
                     user_agent = result.get("user_agent", "")
+                extras = {k: result[k] for k in ("_elapsed", "_timings", "_profile", "_allocator") if k in result}
                 result = {
                     "cf_clearance": cf_clearance,
                     "user_agent": user_agent,
@@ -509,6 +594,7 @@ class Handler(BaseHTTPRequestHandler):
                     "elapsed": f"{elapsed:.2f}s",
                     "final_url": result.get("url", ""),
                 }
+                result.update(extras)
                 if not cf_clearance:
                     result["message"] = "No cf_clearance obtained"
 

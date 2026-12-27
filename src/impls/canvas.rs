@@ -114,7 +114,7 @@ thread_local! {
   static PRISTINE: RefCell<Option<(v8::Global<v8::Context>, v8::Global<v8::Object>)>> = const { RefCell::new(None) };
 }
 
-const PRISTINE_SOURCE: &str = "(() => { const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' }); const pictographic = /\\p{Extended_Pictographic}|\\p{Regional_Indicator}/u; return { graphemes: (text) => Array.from(segmenter.segment(text), (part) => part.segment), emoji: (text) => pictographic.test(text), cos: Math.cos, sin: Math.sin, hypot: Math.hypot }; })()";
+const PRISTINE_SOURCE: &str = "(() => { let segmenter; const pictographic = /\\p{Extended_Pictographic}|\\p{Regional_Indicator}/u; return { graphemes: (text) => { segmenter ||= new Intl.Segmenter(undefined, { granularity: 'grapheme' }); return Array.from(segmenter.segment(text), (part) => part.segment); }, emoji: (text) => pictographic.test(text), cos: Math.cos, sin: Math.sin, hypot: Math.hypot }; })()";
 
 pub fn pristine<'s>(scope: &mut v8::PinScope<'s, '_>, name: &str, arguments: &[v8::Local<'s, v8::Value>]) -> Option<v8::Local<'s, v8::Value>> {
   let existing = PRISTINE.with(|pristine| pristine.borrow().as_ref().map(|(context, helpers)| (v8::Local::new(scope, context), v8::Local::new(scope, helpers))));
@@ -153,6 +153,9 @@ pub fn graphemes<'s>(scope: &mut v8::PinScope<'s, '_>, text: &str) -> Vec<String
 }
 
 pub fn has_emoji<'s>(scope: &mut v8::PinScope<'s, '_>, text: &str) -> bool {
+  if text.is_ascii() {
+    return false;
+  }
   let argument = v8_str(scope, text).into();
   pristine(scope, "emoji", &[argument]).map(|result| result.is_true()).unwrap_or(false)
 }

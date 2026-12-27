@@ -447,15 +447,16 @@ fn start_timer<'s>(scope: &mut v8::PinScope<'s, '_>, args: &v8::FunctionCallback
   };
   let delay = if args.length() > 1 { args.get(1).number_value(scope).unwrap_or(0.0) } else { 0.0 };
   let delay = if delay.is_finite() { delay.max(0.0).min(2147483647.0) } else { 0.0 };
+  let scaled_delay = delay * host::timer_scale();
   let mut extra = Vec::new();
   for index in 2..args.length() {
     extra.push(v8::Global::new(scope, args.get(index)));
   }
-  let timer = Timer { realm, callback: v8::Global::new(scope, callback), args: extra, interval: if repeat { Some(std::time::Duration::from_secs_f64(delay.max(1.0) / 1000.0)) } else { None }, nesting: 0 };
-  if delay >= 10.0 {
-    host::log(format!("timer {} ms realm {realm}", delay));
+  let timer = Timer { realm, callback: v8::Global::new(scope, callback), args: extra, interval: if repeat { Some(std::time::Duration::from_secs_f64(scaled_delay.max(1.0) / 1000.0)) } else { None }, nesting: 0 };
+  if scaled_delay >= 10.0 {
+    host::log(format!("timer {} ms realm {realm}", scaled_delay));
   }
-  Ok(host::add_timer(timer, delay))
+  Ok(host::add_timer(timer, scaled_delay))
 }
 
 h!(set_timeout(scope, args, rv) {
