@@ -132,7 +132,11 @@ def _run_solve(params: dict) -> dict:
 
     env = {**os.environ}
 
-    t0 = time.monotonic()
+    t_args = time.monotonic()
+    print(f"[timing] args built in {(t_args - time.monotonic())*1000:.0f}ms, spawning subprocess...", flush=True)
+    print(f"[timing] cmd: {' '.join(args[:6])}...", flush=True)
+
+    t_spawn = time.monotonic()
     try:
         result = subprocess.run(
             args, capture_output=True, text=True,
@@ -140,8 +144,18 @@ def _run_solve(params: dict) -> dict:
         )
     except subprocess.TimeoutExpired:
         return {"error": "timeout", "message": f"binary timed out after {timeout + 15}s"}
-    elapsed = time.monotonic() - t0
+    t_done = time.monotonic()
+    elapsed = t_done - t_spawn
 
+    # Parse stderr for timing info from the binary
+    stderr_lines = result.stderr.strip().split('\n') if result.stderr else []
+    timing_lines = [l for l in stderr_lines if 'summary' in l.lower() or 'ms' in l.lower()]
+    for line in timing_lines[:5]:
+        print(f"[timing] binary: {line.strip()}", flush=True)
+
+    print(f"[timing] subprocess: spawn→done={elapsed*1000:.0f}ms returncode={result.returncode}", flush=True)
+
+    t_parse = time.monotonic()
     if result.returncode != 0:
         err_text = result.stderr[:500].strip()
         return {"error": "solve_failed", "message": err_text}
@@ -154,6 +168,9 @@ def _run_solve(params: dict) -> dict:
         data = json.loads(raw)
     except json.JSONDecodeError as e:
         return {"error": "solve_failed", "message": f"invalid JSON: {e}"}
+
+    t_parsed = time.monotonic()
+    print(f"[timing] json parse: {(t_parsed - t_parse)*1000:.0f}ms stdout={len(raw)}b", flush=True)
 
     # Enrich with server-side data
     request_id = _new_request_id()
@@ -456,10 +473,17 @@ class Handler(BaseHTTPRequestHandler):
             params.pop("sitekey", None)
             params["_challenge"] = True
 
-        if path == "/solve" or path == "/solve-challenge":
+        if path == "/solve-preclearance":
+            # Preclearance — same as /solve but with clearance flag
+            params["preclearance"] = True
+
+        if path == "/solve" or path == "/solve-challenge" or path == "/solve-preclearance":
             t0 = time.monotonic()
+            print(f"[timing] === REQUEST {path} url={params.get('url','?')[:40]} ===", flush=True)
             result = _run_solve(params)
-            elapsed = time.monotonic() - t0
+            t_solve_done = time.monotonic()
+            elapsed = t_solve_done - t0
+            print(f"[timing] _run_solve total: {elapsed*1000:.0f}ms", flush=True)
             status = 200 if "error" not in result else (
                 504 if result.get("error") == "timeout" else 502
             )
