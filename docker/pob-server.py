@@ -58,7 +58,7 @@ TIMER_SCALE = os.environ.get("POB_TIMER_SCALE", "")
 # _run_solve retries without deobf when script_errors > 0.
 DEOBF_CMD = os.environ.get("POB_DEOBF_CMD", "")
 DEOBF_ROUNDS = os.environ.get("POB_DEOBF_ROUNDS", "2")
-DEOBF_SKIP = os.environ.get("POB_DEOBF_SKIP", "dead properties")
+DEOBF_SKIP = os.environ.get("POB_DEOBF_SKIP", "dead properties,statements,control flow,state machines,int32 helpers,arrow blocks,dispatch")
 _deobf_counter = 0
 _deobf_lock = threading.Lock()
 
@@ -252,8 +252,9 @@ def _run_solve(params: dict) -> dict:
         env["CF_LOG"] = "1"
         env["CFSOLVE_ROUNDS"] = DEOBF_ROUNDS
         env["CFSOLVE_NO_PRINT_EQ"] = "1"
-        if DEOBF_SKIP:
-            env["CFSOLVE_SKIP_STEPS"] = DEOBF_SKIP
+        skip = str(params.get("deobf_skip") or DEOBF_SKIP)
+        if skip:
+            env["CFSOLVE_SKIP_STEPS"] = skip
 
     t_args = time.monotonic()
     print(f"[timing] cmd: {' '.join(args[:6])}... deobf={'on' if deobf_enabled else 'off'}", flush=True)

@@ -21,6 +21,6 @@ RUN chmod +x /opt/pob/cf-solve /opt/pob/cfsolve /opt/pob/cfsolve-wrapper.sh
 WORKDIR /opt/pob
 ENV POB_BINARY=/opt/pob/cf-solve POB_MACHINE=/opt/pob/profile POB_PORT=9989 \
     POB_DEOBF_CMD=/opt/pob/cfsolve-wrapper.sh POB_DEOBF_ROUNDS=2 \
-    POB_DEOBF_SKIP="dead properties"
+    POB_DEOBF_SKIP="dead properties,statements,control flow,state machines,int32 helpers,arrow blocks,dispatch"
 EXPOSE 9989
 CMD ["python3", "/opt/pob/pob-server.py"]
