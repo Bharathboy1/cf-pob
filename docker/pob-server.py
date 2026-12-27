@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import threading
 import time
@@ -50,6 +51,16 @@ ALLOCATOR_PATTERNS = {
 }
 DEFAULT_ALLOCATOR = os.environ.get("POB_ALLOCATOR", "tcmalloc")
 TIMER_SCALE = os.environ.get("POB_TIMER_SCALE", "")
+
+# Deobfuscation: external rewrite command applied to challenge scripts.
+# Set POB_DEOBF_CMD to the cfsolve binary path to enable; empty disables.
+# cfsolve deobf has a ~12% failure rate on certain CF script variants, so
+# _run_solve retries without deobf when script_errors > 0.
+DEOBF_CMD = os.environ.get("POB_DEOBF_CMD", "")
+DEOBF_ROUNDS = os.environ.get("POB_DEOBF_ROUNDS", "2")
+DEOBF_SKIP = os.environ.get("POB_DEOBF_SKIP", "dead properties")
+_deobf_counter = 0
+_deobf_lock = threading.Lock()
 
 
 def _resolve_allocator(name):
@@ -124,6 +135,39 @@ def _proxy_to_url(proxy):
     return ""
 
 
+def _exec_solve(args, env, timeout):
+    """Run cf-solve subprocess, return (data_or_error, elapsed_secs, stderr_lines)."""
+    t_spawn = time.monotonic()
+    try:
+        result = subprocess.run(
+            args, capture_output=True, text=True,
+            timeout=timeout + 15, env=env,
+        )
+    except subprocess.TimeoutExpired:
+        return {"error": "timeout", "message": f"binary timed out after {timeout + 15}s"}, time.monotonic() - t_spawn, []
+    elapsed = time.monotonic() - t_spawn
+
+    stderr_lines = result.stderr.strip().split('\n') if result.stderr else []
+    timing_lines = [l for l in stderr_lines if 'summary' in l.lower() or 'ms' in l.lower()]
+    for line in timing_lines[:5]:
+        print(f"[timing] binary: {line.strip()}", flush=True)
+    print(f"[timing] subprocess: spawn→done={elapsed*1000:.0f}ms returncode={result.returncode}", flush=True)
+
+    if result.returncode != 0:
+        return {"error": "solve_failed", "message": result.stderr[:500].strip()}, elapsed, stderr_lines
+
+    raw = result.stdout.strip()
+    if not raw:
+        return {"error": "solve_failed", "message": "binary returned empty output"}, elapsed, stderr_lines
+
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as e:
+        return {"error": "solve_failed", "message": f"invalid JSON: {e}"}, elapsed, stderr_lines
+
+    return data, elapsed, stderr_lines
+
+
 def _run_solve(params: dict) -> dict:
     """Synchronous cf-solve execution."""
     url = params.get("url", "")
@@ -194,45 +238,53 @@ def _run_solve(params: dict) -> dict:
     if timer_scale:
         env["CF_TIMER_SCALE"] = timer_scale
 
+    # Deobfuscation: set up per-request dump directory and env vars
+    deobf_enabled = bool(DEOBF_CMD) and not params.get("no_deobf", False)
+    deobf_dir = ""
+    if deobf_enabled:
+        global _deobf_counter
+        with _deobf_lock:
+            _deobf_counter += 1
+            deobf_dir = f"/tmp/pob-deobf-{_deobf_counter}"
+        os.makedirs(deobf_dir, exist_ok=True)
+        env["CF_REWRITE_CMD"] = DEOBF_CMD
+        env["CF_REWRITE_DUMP"] = deobf_dir
+        env["CF_LOG"] = "1"
+        env["CFSOLVE_ROUNDS"] = DEOBF_ROUNDS
+        env["CFSOLVE_NO_PRINT_EQ"] = "1"
+        if DEOBF_SKIP:
+            env["CFSOLVE_SKIP_STEPS"] = DEOBF_SKIP
+
     t_args = time.monotonic()
-    print(f"[timing] args built in {(t_args - time.monotonic())*1000:.0f}ms, spawning subprocess...", flush=True)
-    print(f"[timing] cmd: {' '.join(args[:6])}...", flush=True)
+    print(f"[timing] cmd: {' '.join(args[:6])}... deobf={'on' if deobf_enabled else 'off'}", flush=True)
 
-    t_spawn = time.monotonic()
-    try:
-        result = subprocess.run(
-            args, capture_output=True, text=True,
-            timeout=timeout + 15, env=env,
-        )
-    except subprocess.TimeoutExpired:
-        return {"error": "timeout", "message": f"binary timed out after {timeout + 15}s"}
-    t_done = time.monotonic()
-    elapsed = t_done - t_spawn
+    data, elapsed, stderr_lines = _exec_solve(args, env, timeout)
 
-    # Parse stderr for timing info from the binary
-    stderr_lines = result.stderr.strip().split('\n') if result.stderr else []
-    timing_lines = [l for l in stderr_lines if 'summary' in l.lower() or 'ms' in l.lower()]
-    for line in timing_lines[:5]:
-        print(f"[timing] binary: {line.strip()}", flush=True)
+    # Retry without deobf if script errors occurred (cfsolve deobf bug ~12%)
+    if deobf_enabled and isinstance(data, dict) and not data.get("error"):
+        script_errors = data.get("script_errors") or []
+        cleared = data.get("cleared", False)
+        token = data.get("turnstile") or ""
+        if (script_errors or (not cleared and not token)) and not data.get("_no_retry"):
+            print(f"[deobf] script errors with deobf, retrying without: {str(script_errors)[:200]}", flush=True)
+            env2 = {k: v for k, v in env.items()
+                    if not k.startswith("CFSOLVE_") and k not in ("CF_REWRITE_CMD", "CF_REWRITE_DUMP", "CF_LOG")}
+            env2["CF_TIMING"] = "1"
+            data2, elapsed2, stderr_lines2 = _exec_solve(args, env2, timeout)
+            if isinstance(data2, dict) and not data2.get("error"):
+                cleared2 = data2.get("cleared", False)
+                token2 = data2.get("turnstile") or ""
+                if cleared2 or token2:
+                    data, elapsed, stderr_lines = data2, elapsed + elapsed2, stderr_lines2
+                    deobf_enabled = False
+                    print(f"[deobf] retry succeeded in {elapsed2*1000:.0f}ms", flush=True)
 
-    print(f"[timing] subprocess: spawn→done={elapsed*1000:.0f}ms returncode={result.returncode}", flush=True)
+    # Clean up deobf dump directory
+    if deobf_dir:
+        shutil.rmtree(deobf_dir, ignore_errors=True)
 
-    t_parse = time.monotonic()
-    if result.returncode != 0:
-        err_text = result.stderr[:500].strip()
-        return {"error": "solve_failed", "message": err_text}
-
-    raw = result.stdout.strip()
-    if not raw:
-        return {"error": "solve_failed", "message": "binary returned empty output"}
-
-    try:
-        data = json.loads(raw)
-    except json.JSONDecodeError as e:
-        return {"error": "solve_failed", "message": f"invalid JSON: {e}"}
-
-    t_parsed = time.monotonic()
-    print(f"[timing] json parse: {(t_parsed - t_parse)*1000:.0f}ms stdout={len(raw)}b", flush=True)
+    if isinstance(data, dict) and data.get("error"):
+        return data
 
     # Enrich with server-side data
     request_id = _new_request_id()
