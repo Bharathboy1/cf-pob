@@ -37,7 +37,7 @@ PROFILE_FLAGS = {
     "tuned_m50": "--turbofan --invocation-count-for-maglev=50 --invocation-count-for-turbofan=100 --no-lazy-feedback-allocation --no-single-threaded-gc",
     "tuned_m200": "--turbofan --invocation-count-for-maglev=200 --invocation-count-for-turbofan=300 --no-lazy-feedback-allocation --no-single-threaded-gc",
     "nomag_tf200": "--turbofan --no-maglev --invocation-count-for-turbofan=200 --no-lazy-feedback-allocation --no-single-threaded-gc",
-    "tuned_parallel": f"--turbofan --invocation-count-for-maglev=100 --invocation-count-for-turbofan=200 --no-lazy-feedback-allocation --no-single-threaded-gc {PARALLEL}",
+    "tuned_parallel": f"--turbofan --invocation-count-for-maglev=100 --invocation-count-for-turbofan=200 --no-lazy-feedback-allocation --no-single-threaded-gc --no-lazy {PARALLEL}",
     "tuned_parallel_aggr": f"--turbofan --invocation-count-for-maglev=50 --invocation-count-for-turbofan=100 --no-lazy-feedback-allocation --no-single-threaded-gc {PARALLEL}",
     "tuned_parallel_aggressive": f"--turbofan --invocation-count-for-maglev=10 --invocation-count-for-turbofan=50 --no-lazy-feedback-allocation --no-single-threaded-gc {PARALLEL}",
 }
