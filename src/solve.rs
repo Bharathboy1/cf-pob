@@ -222,7 +222,15 @@ fn round(options: &Options, outgoing: &Option<transport::Outgoing>, pending: Pen
   let clearance_host = url::Url::parse(&page.url).ok().and_then(|url| url.host_str().map(str::to_string)).unwrap_or_default();
   let jar = session.jar.clone();
   let has_clearance = move || jar.lock().map(|jar| jar.cookies.get(&clearance_host).is_some_and(|cookies| cookies.iter().any(|(name, _)| name == "cf_clearance"))).unwrap_or(false);
-  let stop_early = |has: &dyn Fn() -> bool| (options.stop_at_clearance && has()) || (widget && impls::trace::turnstile_token().is_some());
+  let expect_preclearance = std::env::var("CF_PRECLEARANCE").is_ok_and(|value| !value.is_empty() && value != "0");
+  let preclearance_ready = || {
+    !expect_preclearance
+      || impls::trace::preclearance().is_some()
+      || impls::trace::since_first("complete").is_some_and(|age| age >= 1500.0)
+  };
+  let stop_early = |has: &dyn Fn() -> bool| {
+    (options.stop_at_clearance && has()) || (widget && impls::trace::turnstile_token().is_some() && preclearance_ready())
+  };
   impls::policy::stage_headers(&page.headers);
   let realm = impls::window::create_realm(scope, RealmKind::Page, &page.url, None, None, "page");
   host::set_nav_start(realm, 0.0);

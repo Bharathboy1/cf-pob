@@ -108,6 +108,21 @@ pub fn next_index() -> usize {
 }
 
 pub fn send(request: Request, then: Continuation) {
+  if request.method == "POST"
+    && std::env::var("CF_PRECLEARANCE").is_ok_and(|value| !value.is_empty() && value != "0")
+    && crate::impls::trace::capture_preclearance(&request.url, &request.body)
+  {
+    let response = Response {
+      status: 200,
+      headers: Vec::new(),
+      body: Vec::new(),
+      url: request.url.clone(),
+      protocol: "h2".into(),
+      encoded_size: 0,
+    };
+    host::queue_task(0, Box::new(move |scope| then(scope, Ok(response))));
+    return;
+  }
   let at = host::with(|host| host.started.elapsed().as_secs_f64() * 1000.0);
   host::log(format!("request {} {} {} {}", request.context, request.kind, request.method, &request.url[..request.url.len().min(120)]));
   NET.with(|net| {

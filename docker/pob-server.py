@@ -51,7 +51,9 @@ ALLOCATOR_PATTERNS = {
     "mimalloc": ["libmimalloc.so.2"],
 }
 DEFAULT_ALLOCATOR = os.environ.get("POB_ALLOCATOR", "tcmalloc")
-TIMER_SCALE = os.environ.get("POB_TIMER_SCALE", "0.8")
+TIMER_SCALE = os.environ.get("POB_TIMER_SCALE", "1.0")
+DEFAULT_MINIFY = os.environ.get("POB_MINIFY", "1")
+DEFAULT_COPY_PROP_MODE = os.environ.get("POB_COPY_PROP_MODE", "linear_constants")
 
 # Deobfuscation: external rewrite command applied to challenge scripts.
 # Set POB_DEOBF_CMD to the cfsolve binary path to enable; empty disables.
@@ -60,7 +62,7 @@ TIMER_SCALE = os.environ.get("POB_TIMER_SCALE", "0.8")
 DEOBF_CMD = os.environ.get("POB_DEOBF_CMD", "")
 DEOBF_ROUNDS = os.environ.get("POB_DEOBF_ROUNDS", "2")
 DEOBF_FIRST_TIMEOUT = int(os.environ.get("POB_DEOBF_FIRST_TIMEOUT", "5"))
-DEOBF_SKIP = os.environ.get("POB_DEOBF_SKIP", "dead properties,statements,control flow,state machines,int32 helpers,arrow blocks,dispatch,helper objects,copy propagation")
+DEOBF_SKIP = os.environ.get("POB_DEOBF_SKIP", "dead properties,statements,control flow,state machines,int32 helpers,arrow blocks,dispatch,helper objects")
 _deobf_counter = 0
 _deobf_lock = threading.Lock()
 
@@ -257,6 +259,10 @@ def _run_solve(params: dict) -> dict:
         env.pop("LD_PRELOAD", None)
     if timer_scale:
         env["CF_TIMER_SCALE"] = timer_scale
+    if preclearance:
+        env["CF_PRECLEARANCE"] = "1"
+        if sitekey:
+            env["CF_PRECLEARANCE_SITEKEY"] = str(sitekey)
 
     # Deobfuscation: set up per-request dump directory and env vars
     deobf_enabled = bool(DEOBF_CMD) and not params.get("no_deobf", False)
@@ -278,14 +284,24 @@ def _run_solve(params: dict) -> dict:
             except (TypeError, ValueError):
                 pass
         copy_prop_mode = params.get("copy_prop_mode")
+        if copy_prop_mode is None:
+            copy_prop_mode = DEFAULT_COPY_PROP_MODE
+        copy_prop_mode = str(copy_prop_mode).strip().lower()
         if copy_prop_mode:
-            env["CFSOLVE_COPY_PROP_MODE"] = str(copy_prop_mode).strip().lower()[:32]
+            env["CFSOLVE_COPY_PROP_MODE"] = copy_prop_mode[:32]
+        else:
+            env.pop("CFSOLVE_COPY_PROP_MODE", None)
         if params.get("deobf_only_decode"):
             env["CFSOLVE_ONLY_DECODE"] = "1"
         if params.get("no_hygiene"):
             env["CFSOLVE_NO_HYGIENE"] = "1"
-        if params.get("minify"):
+        minify = params.get("minify", DEFAULT_MINIFY)
+        if isinstance(minify, str):
+            minify = minify.strip().lower() not in ("", "0", "false", "off", "no")
+        if minify:
             env["CFSOLVE_MINIFY"] = "1"
+        else:
+            env.pop("CFSOLVE_MINIFY", None)
         skip = str(params.get("deobf_skip") or DEOBF_SKIP)
         if skip:
             env["CFSOLVE_SKIP_STEPS"] = skip
@@ -460,8 +476,8 @@ def _run_solve(params: dict) -> dict:
         "expires_at": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(resp_expires)),
     }
 
-    # Create session for follow-up requests (only for pool/caller proxy solves)
-    if data.get("cleared") and proxy:
+    # Create session for follow-up requests (same egress IP and cookie jar)
+    if data.get("cleared"):
         session_id = _new_session_id()
         sess_expires = time.time() + SESSION_TTL
         with _store_lock:
@@ -638,11 +654,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def _respond(self, status: int, body: dict):
         data = json.dumps(body, separators=(",", ":")).encode()
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def _check_auth(self) -> bool:
         """Return True if authorized. Sends 401 and returns False otherwise."""
@@ -693,6 +712,19 @@ class Handler(BaseHTTPRequestHandler):
             self._respond(404, {"error": "not_found"})
 
     def do_POST(self):
+        try:
+            self._do_POST()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as e:  # noqa: BLE001
+            import traceback
+            traceback.print_exc()
+            try:
+                self._respond(500, {"error": "internal", "message": f"{type(e).__name__}: {e}"})
+            except Exception:
+                pass
+
+    def _do_POST(self):
         if not self._check_auth():
             return
         try:
@@ -742,7 +774,7 @@ class Handler(BaseHTTPRequestHandler):
                         user_agent = h[1]
                 if not user_agent:
                     user_agent = result.get("user_agent", "")
-                extras = {k: result[k] for k in ("_elapsed", "_timings", "_profile", "_allocator", "_attempts") if k in result}
+                extras = {k: result[k] for k in ("_elapsed", "_timings", "_profile", "_allocator", "_attempts", "session") if k in result}
                 result = {
                     "cf_clearance": cf_clearance,
                     "user_agent": user_agent,

@@ -163,6 +163,7 @@ fn verdict_code(verdict: Verdict) -> &'static str {
 fn outcome_json(outcome: &Outcome) -> serde_json::Value {
   let fingerprint = &outcome.fingerprint;
   let clearance = &outcome.clearance;
+  let preclearance = research_cf::preclearance();
   serde_json::json!({
     "cleared": outcome.cleared,
     "status": outcome.status,
@@ -193,6 +194,8 @@ fn outcome_json(outcome: &Outcome) -> serde_json::Value {
     },
     "script_errors": outcome.script_errors.len(),
     "turnstile": outcome.turnstile,
+    "secondary_token": preclearance.as_ref().map(|capture| capture.secondary_token.clone()),
+    "clearance_url": preclearance.as_ref().map(|capture| capture.clearance_url.clone()),
   })
 }
 

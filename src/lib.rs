@@ -33,6 +33,7 @@ pub use identity::Identity;
 pub use options::{Options, Traffic, DEFAULT_ROUNDS, DEFAULT_TUNNEL, DEFAULT_WAIT};
 pub use outcome::{Clearance, Exit, Fingerprint, MachineState, Outcome, Verdict};
 pub use vendor::Vendor;
+pub use impls::trace::{preclearance, PreclearanceCapture};
 pub use pool::solve_many;
 pub use precursor::{refresh, Injection, Refresh};
 pub use solve::solve;

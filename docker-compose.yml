@@ -11,6 +11,9 @@ services:
       POB_COUNTRY: "${POB_COUNTRY:-US}"
       POB_PROFILE: "${POB_PROFILE:-tuned_parallel}"
       POB_ALLOCATOR: "${POB_ALLOCATOR:-tcmalloc}"
+      POB_TIMER_SCALE: "${POB_TIMER_SCALE:-1.0}"
+      POB_COPY_PROP_MODE: "${POB_COPY_PROP_MODE:-linear_constants}"
+      POB_MINIFY: "${POB_MINIFY:-1}"
       API_KEY: "${API_KEY:-}"
     shm_size: "256m"
     healthcheck:
