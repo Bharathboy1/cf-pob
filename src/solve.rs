@@ -233,8 +233,11 @@ fn round(options: &Options, outgoing: &Option<transport::Outgoing>, pending: Pen
   let mut executed = !widget;
   let idle_widget = || impls::trace::since_first("init").is_some_and(|age| age >= WIDGET_IDLE_MS) && !impls::trace::has_message("execute");
   loop {
-    runtime::run_until(scope, deadline, || (!clicked && impls::trace::has_message("interactiveBegin")) || impls::interact::navigation_done().is_some() || stop_early(&has_clearance) || (!executed && idle_widget()));
+    runtime::run_until(scope, deadline, || (!clicked && impls::trace::has_message("interactiveBegin")) || impls::interact::navigation_done().is_some() || stop_early(&has_clearance) || impls::trace::has_message("fail") || (!executed && idle_widget()));
     stop_if_halted(started)?;
+    if impls::trace::has_message("fail") && impls::trace::turnstile_token().is_none() {
+      break;
+    }
     if !executed && idle_widget() && !stop_early(&has_clearance) {
       executed = true;
       impls::interact::execute_turnstile(realm);

@@ -10,6 +10,7 @@ Endpoints:
 Listens on 0.0.0.0:9989 by default (POB_PORT env var).
 """
 
+import base64
 import glob
 import hashlib
 import json
@@ -281,6 +282,10 @@ def _run_solve(params: dict) -> dict:
             env["CFSOLVE_COPY_PROP_MODE"] = str(copy_prop_mode).strip().lower()[:32]
         if params.get("deobf_only_decode"):
             env["CFSOLVE_ONLY_DECODE"] = "1"
+        if params.get("no_hygiene"):
+            env["CFSOLVE_NO_HYGIENE"] = "1"
+        if params.get("minify"):
+            env["CFSOLVE_MINIFY"] = "1"
         skip = str(params.get("deobf_skip") or DEOBF_SKIP)
         if skip:
             env["CFSOLVE_SKIP_STEPS"] = skip
@@ -329,6 +334,19 @@ def _run_solve(params: dict) -> dict:
                     files.append([name, os.path.getsize(path)])
             if files:
                 attempt["dumps"] = files
+            if params.get("debug_dumps") and isinstance(data, dict):
+                failed_attempt = bool(data.get("error")) or not (data.get("cleared") or data.get("turnstile"))
+                if failed_attempt:
+                    contents = {}
+                    for root, _dirs, names in os.walk(deobf_dir):
+                        for name in sorted(names):
+                            if name.endswith(".deobf.js"):
+                                continue
+                            path = os.path.join(root, name)
+                            with open(path, "rb") as handle:
+                                contents[name] = base64.b64encode(handle.read()).decode()
+                    if contents:
+                        attempt["dump_contents"] = contents
         except OSError:
             pass
         attempts.append(attempt)
