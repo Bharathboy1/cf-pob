@@ -59,7 +59,7 @@ TIMER_SCALE = os.environ.get("POB_TIMER_SCALE", "0.8")
 DEOBF_CMD = os.environ.get("POB_DEOBF_CMD", "")
 DEOBF_ROUNDS = os.environ.get("POB_DEOBF_ROUNDS", "2")
 DEOBF_FIRST_TIMEOUT = int(os.environ.get("POB_DEOBF_FIRST_TIMEOUT", "5"))
-DEOBF_SKIP = os.environ.get("POB_DEOBF_SKIP", "dead properties,statements,control flow,state machines,int32 helpers,arrow blocks,dispatch,helper objects")
+DEOBF_SKIP = os.environ.get("POB_DEOBF_SKIP", "dead properties,statements,control flow,state machines,int32 helpers,arrow blocks,dispatch,helper objects,copy propagation")
 _deobf_counter = 0
 _deobf_lock = threading.Lock()
 
@@ -271,6 +271,16 @@ def _run_solve(params: dict) -> dict:
         env["CF_LOG"] = "1"
         env["CFSOLVE_ROUNDS"] = DEOBF_ROUNDS
         env["CFSOLVE_NO_PRINT_EQ"] = "1"
+        if params.get("deobf_rounds") is not None:
+            try:
+                env["CFSOLVE_ROUNDS"] = str(max(1, min(10, int(params["deobf_rounds"]))))
+            except (TypeError, ValueError):
+                pass
+        copy_prop_mode = params.get("copy_prop_mode")
+        if copy_prop_mode:
+            env["CFSOLVE_COPY_PROP_MODE"] = str(copy_prop_mode).strip().lower()[:32]
+        if params.get("deobf_only_decode"):
+            env["CFSOLVE_ONLY_DECODE"] = "1"
         skip = str(params.get("deobf_skip") or DEOBF_SKIP)
         if skip:
             env["CFSOLVE_SKIP_STEPS"] = skip
