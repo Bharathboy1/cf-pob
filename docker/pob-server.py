@@ -54,8 +54,8 @@ TIMER_SCALE = os.environ.get("POB_TIMER_SCALE", "0.8")
 
 # Deobfuscation: external rewrite command applied to challenge scripts.
 # Set POB_DEOBF_CMD to the cfsolve binary path to enable; empty disables.
-# cfsolve deobf has a ~12% failure rate on certain CF script variants, so
-# _run_solve retries without deobf when script_errors > 0.
+# _run_solve retries without deobf when the deobf attempt fails or produces
+# script errors / no token.
 DEOBF_CMD = os.environ.get("POB_DEOBF_CMD", "")
 DEOBF_ROUNDS = os.environ.get("POB_DEOBF_ROUNDS", "2")
 DEOBF_FIRST_TIMEOUT = int(os.environ.get("POB_DEOBF_FIRST_TIMEOUT", "5"))
@@ -155,7 +155,25 @@ def _exec_solve(args, env, timeout):
     print(f"[timing] subprocess: spawn→done={elapsed*1000:.0f}ms returncode={result.returncode}", flush=True)
 
     if result.returncode != 0:
-        return {"error": "solve_failed", "message": result.stderr[:500].strip()}, elapsed, stderr_lines
+        err = {"error": "solve_failed", "message": result.stderr[:500].strip()}
+        raw = result.stdout.strip()
+        if raw:
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    serr = parsed.get("script_errors")
+                    if isinstance(serr, list):
+                        serr = serr[:5]
+                    err["_outcome"] = {
+                        "cleared": parsed.get("cleared"),
+                        "verdict": parsed.get("verdict"),
+                        "elapsed_ms": parsed.get("elapsed_ms"),
+                        "script_errors": serr,
+                        "turnstile_len": len(parsed.get("turnstile") or ""),
+                    }
+            except (ValueError, TypeError):
+                pass
+        return err, elapsed, stderr_lines
 
     raw = result.stdout.strip()
     if not raw:
@@ -260,6 +278,30 @@ def _run_solve(params: dict) -> dict:
     t_args = time.monotonic()
     print(f"[timing] cmd: {' '.join(args[:6])}... deobf={'on' if deobf_enabled else 'off'}", flush=True)
 
+    attempts = []
+
+    def summary(strategy, data, elapsed_s, stderr_lines):
+        s = {"strategy": strategy, "elapsed_ms": round(elapsed_s * 1000)}
+        if isinstance(data, dict):
+            if data.get("error"):
+                s["error"] = data.get("error")
+                s["message"] = str(data.get("message", ""))[:300]
+            else:
+                token = data.get("turnstile") or ""
+                s["cleared"] = bool(data.get("cleared"))
+                s["verdict"] = data.get("verdict")
+                s["token_len"] = len(token)
+                s["elapsed_ms_binary"] = data.get("elapsed_ms")
+                serr = data.get("script_errors")
+                s["script_errors"] = len(serr) if isinstance(serr, list) else serr
+            if isinstance(data.get("_outcome"), dict):
+                s["outcome"] = data["_outcome"]
+        err_lines = [l.strip()[:300] for l in stderr_lines
+                     if "script error" in l.lower() or l.strip().startswith("error ")][:3]
+        if err_lines:
+            s["stderr_errors"] = err_lines
+        return s
+
     # With deobf, use shorter timeout so retry has headroom
     first_timeout = min(timeout, DEOBF_FIRST_TIMEOUT) if deobf_enabled else timeout
     first_args = list(args)
@@ -267,8 +309,21 @@ def _run_solve(params: dict) -> dict:
     if wait_idx >= 0 and deobf_enabled:
         first_args[wait_idx + 1] = str(first_timeout)
     data, elapsed, stderr_lines = _exec_solve(first_args, env, first_timeout)
+    if deobf_enabled:
+        attempt = summary("deobf", data, elapsed, stderr_lines)
+        try:
+            files = []
+            for root, _dirs, names in os.walk(deobf_dir):
+                for name in sorted(names):
+                    path = os.path.join(root, name)
+                    files.append([name, os.path.getsize(path)])
+            if files:
+                attempt["dumps"] = files
+        except OSError:
+            pass
+        attempts.append(attempt)
 
-    # Retry without deobf on failure (cfsolve deobf can break ~2% of scripts)
+    # Retry without deobf on failure (timeout, binary failure, script errors, no token)
     if deobf_enabled:
         need_retry = False
         if isinstance(data, dict) and data.get("error"):
@@ -286,6 +341,7 @@ def _run_solve(params: dict) -> dict:
                     if not k.startswith("CFSOLVE_") and k not in ("CF_REWRITE_CMD", "CF_REWRITE_DUMP", "CF_LOG")}
             env2["CF_TIMING"] = "1"
             data2, elapsed2, stderr_lines2 = _exec_solve(args, env2, timeout)
+            attempts.append(summary("plain", data2, elapsed2, stderr_lines2))
             if isinstance(data2, dict) and not data2.get("error"):
                 cleared2 = data2.get("cleared", False)
                 token2 = data2.get("turnstile") or ""
@@ -293,12 +349,16 @@ def _run_solve(params: dict) -> dict:
                     data, elapsed, stderr_lines = data2, elapsed + elapsed2, stderr_lines2
                     deobf_enabled = False
                     print(f"[deobf] retry without deobf succeeded in {elapsed2*1000:.0f}ms (total {elapsed*1000:.0f}ms)", flush=True)
+            else:
+                elapsed = elapsed + elapsed2
 
     # Clean up deobf dump directory
     if deobf_dir:
         shutil.rmtree(deobf_dir, ignore_errors=True)
 
     if isinstance(data, dict) and data.get("error"):
+        if attempts:
+            data["_attempts"] = attempts
         return data
 
     # Enrich with server-side data
@@ -307,6 +367,8 @@ def _run_solve(params: dict) -> dict:
     data["_elapsed"] = round(elapsed, 3)
     data["_profile"] = profile
     data["_allocator"] = os.path.basename(preload) if preload else "none"
+    if attempts:
+        data["_attempts"] = attempts
     timings = {}
     js_timings = {}
     for line in stderr_lines:
@@ -652,7 +714,7 @@ class Handler(BaseHTTPRequestHandler):
                         user_agent = h[1]
                 if not user_agent:
                     user_agent = result.get("user_agent", "")
-                extras = {k: result[k] for k in ("_elapsed", "_timings", "_profile", "_allocator") if k in result}
+                extras = {k: result[k] for k in ("_elapsed", "_timings", "_profile", "_allocator", "_attempts") if k in result}
                 result = {
                     "cf_clearance": cf_clearance,
                     "user_agent": user_agent,
