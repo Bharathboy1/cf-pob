@@ -58,6 +58,7 @@ TIMER_SCALE = os.environ.get("POB_TIMER_SCALE", "0.8")
 # _run_solve retries without deobf when script_errors > 0.
 DEOBF_CMD = os.environ.get("POB_DEOBF_CMD", "")
 DEOBF_ROUNDS = os.environ.get("POB_DEOBF_ROUNDS", "2")
+DEOBF_FIRST_TIMEOUT = int(os.environ.get("POB_DEOBF_FIRST_TIMEOUT", "5"))
 DEOBF_SKIP = os.environ.get("POB_DEOBF_SKIP", "dead properties,statements,control flow,state machines,int32 helpers,arrow blocks,dispatch,helper objects")
 _deobf_counter = 0
 _deobf_lock = threading.Lock()
@@ -260,7 +261,7 @@ def _run_solve(params: dict) -> dict:
     print(f"[timing] cmd: {' '.join(args[:6])}... deobf={'on' if deobf_enabled else 'off'}", flush=True)
 
     # With deobf, use shorter timeout so retry has headroom
-    first_timeout = min(timeout, 4) if deobf_enabled else timeout
+    first_timeout = min(timeout, DEOBF_FIRST_TIMEOUT) if deobf_enabled else timeout
     first_args = list(args)
     wait_idx = first_args.index("--wait") if "--wait" in first_args else -1
     if wait_idx >= 0 and deobf_enabled:
