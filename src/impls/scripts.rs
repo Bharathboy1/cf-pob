@@ -58,11 +58,23 @@ fn throw_error(scope: &mut v8::PinScope, message: &str) {
   scope.throw_exception(error);
 }
 
+fn console_noop<'s, 'i>(_scope: &mut v8::PinScope<'s, 'i>, _args: v8::FunctionCallbackArguments<'s>, _rv: v8::ReturnValue<'s, v8::Value>) {}
+
 fn extend_console<'s>(scope: &mut v8::PinScope<'s, '_>, global: v8::Local<'s, v8::Object>) {
   let Some(console) = get_prop(scope, global, "console").and_then(|console| console.to_object(scope)) else { return };
   if let Some(function) = native(scope, "createTask", 0, create_task) {
     let key = v8_str(scope, "createTask");
     console.set(scope, key.into(), function.into());
+  }
+  // Override console methods with native C++ callbacks so toString() returns
+  // "function log() { [native code] }" — matching real Chrome's fingerprint.
+  // Without this, CF's Turnstile script detects V8's built-in console stubs
+  // and triggers widget failure.
+  for method in &["log", "warn", "error", "info", "debug", "trace", "dir", "dirxml", "table", "count", "countReset", "group", "groupCollapsed", "groupEnd", "clear", "assert", "timeLog", "timeEnd", "timeStamp"] {
+    if let Some(function) = native(scope, method, 0, console_noop) {
+      let key = v8_str(scope, method);
+      console.set(scope, key.into(), function.into());
+    }
   }
   let is_document = get_prop(scope, global, "document").is_some_and(|document| document.is_object());
   if !is_document {
