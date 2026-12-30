@@ -68,13 +68,19 @@ fn extend_console<'s>(scope: &mut v8::PinScope<'s, '_>, global: v8::Local<'s, v8
   }
   // Override console methods with native C++ callbacks so toString() returns
   // "function log() { [native code] }" — matching real Chrome's fingerprint.
-  // Without this, CF's Turnstile script detects V8's built-in console stubs
-  // and triggers widget failure.
-  for method in &["log", "warn", "error", "info", "debug", "trace", "dir", "dirxml", "table", "count", "countReset", "group", "groupCollapsed", "groupEnd", "clear", "assert", "timeLog", "timeEnd", "timeStamp"] {
+  for method in &["log", "warn", "error", "info", "debug", "trace", "count", "countReset", "group", "groupCollapsed", "groupEnd", "clear", "assert", "timeLog", "timeEnd", "timeStamp"] {
     if let Some(function) = native(scope, method, 0, console_noop) {
       let key = v8_str(scope, method);
       console.set(scope, key.into(), function.into());
     }
+  }
+  // dir, dirxml, table: wrap originals with error_reading_log (upstream fix)
+  for name in ["dir", "dirxml", "table"] {
+    let Some(original) = get_prop(scope, console, name).filter(|original| original.is_function()) else { continue };
+    let Some(function) = v8::Function::builder(error_reading_log).data(original).length(0).constructor_behavior(v8::ConstructorBehavior::Throw).build(scope) else { continue };
+    let key = v8_str(scope, name);
+    function.set_name(key);
+    console.set(scope, key.into(), function.into());
   }
   let is_document = get_prop(scope, global, "document").is_some_and(|document| document.is_object());
   if !is_document {
@@ -110,6 +116,23 @@ fn run_task<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>, args: v8::FunctionCallback
   let receiver = v8::undefined(scope).into();
   if let Some(result) = action.call(scope, receiver, &[]) {
     rv.set(result);
+  }
+}
+
+fn error_reading_log<'s, 'i>(scope: &mut v8::PinScope<'s, 'i>, args: v8::FunctionCallbackArguments<'s>, _rv: v8::ReturnValue<'s, v8::Value>) {
+  let Ok(original) = v8::Local::<v8::Function>::try_from(args.data()) else { return };
+  let items: Vec<v8::Local<v8::Value>> = (0..args.length()).map(|index| args.get(index)).collect();
+  if original.call(scope, args.this().into(), &items).is_none() {
+    return;
+  }
+  for item in items.into_iter().filter(|item| item.is_native_error()) {
+    let Some(error) = item.to_object(scope) else { continue };
+    for field in ["name", "message"] {
+      let key = v8_str(scope, field);
+      if error.get(scope, key.into()).is_none() {
+        return;
+      }
+    }
   }
 }
 

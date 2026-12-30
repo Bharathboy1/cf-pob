@@ -1,4 +1,4 @@
-/target
+target/
 .DS_Store
 .env
 .env.*
@@ -6,4 +6,6 @@
 *.rej
 .vscode/
 .idea/
-docker/__pycache__/
+*.node
+__pycache__/
+*.whl
